@@ -1,0 +1,30 @@
+[Unit]
+Description=Karabas Go core update mirror
+Documentation=https://github.com/andykarpov/karabas-go-core-menu
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=karabas
+Group=karabas
+WorkingDirectory=/opt/karabas-mirror
+Environment=KARABAS_MIRROR_PORT=8095
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Optional: KARABAS_MIRROR_PORT=... in this file overrides the default above.
+EnvironmentFile=-/etc/default/karabas-mirror
+ExecStart=/usr/bin/python3 /opt/karabas-mirror/mirror.py serve \
+    --data-dir /var/lib/karabas-mirror \
+    --bind 0.0.0.0 \
+    --port ${KARABAS_MIRROR_PORT} \
+    --sync-every 600
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/karabas-mirror
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Runtime state of the mirror
+data/
+dl/
+manifest.json
+state.json
+.sync.lock
+*.part
+
+# Logs
+*.log
+*.log.1
+
+# OS files
+.DS_Store
+Thumbs.db
