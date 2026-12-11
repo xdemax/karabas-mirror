@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import http.server
+import json
 import logging
 import tempfile
 import threading
@@ -181,6 +182,10 @@ class MirrorTests(unittest.TestCase):
             self.assertEqual(response.status, 404)
             response.close()
             conn.close()
+
+            visitors = json.loads((self.data / "visitors.json").read_text("utf-8"))
+            self.assertEqual(visitors["unique"], 1)
+            self.assertNotIn("127.0.0.1", json.dumps(visitors))
         finally:
             srv.close()
 
@@ -204,6 +209,34 @@ class MirrorTests(unittest.TestCase):
 
 
 class UnitTests(unittest.TestCase):
+    def test_canonical_address(self) -> None:
+        self.assertEqual(mirror.canonical_address("192.168.1.5"), "192.168.1.5")
+        self.assertEqual(mirror.canonical_address("::ffff:192.168.0.1"), "192.168.0.1")
+        self.assertEqual(mirror.canonical_address("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::")
+        self.assertEqual(mirror.canonical_address("[2001:db8::1]"), "2001:db8::")
+        self.assertIsNone(mirror.canonical_address("unknown"))
+
+    def test_visitor_counter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            counter = mirror.VisitorCounter(path)
+            self.assertTrue(counter.add("10.0.0.1"))
+            self.assertFalse(counter.add("10.0.0.1"))
+            self.assertTrue(counter.add("10.0.0.2"))
+            self.assertTrue(counter.add("2001:db8::1"))
+            self.assertFalse(counter.add("2001:db8::2"))  # same /64
+            self.assertEqual(counter.unique, 3)
+
+            raw = (path / mirror.VISITORS_NAME).read_text("utf-8")
+            self.assertNotIn("10.0.0.1", raw)
+            self.assertNotIn("2001:db8", raw)
+
+            again = mirror.VisitorCounter(path)
+            self.assertEqual(again.unique, 3)
+            self.assertFalse(again.add("10.0.0.1"))
+            self.assertTrue(again.add("10.0.0.3"))
+            self.assertEqual(again.unique, 4)
+
     def test_safe_name(self) -> None:
         self.assertTrue(mirror.safe_name("boot.kg"))
         self.assertTrue(mirror.safe_name("karabas_go.kgfw"))

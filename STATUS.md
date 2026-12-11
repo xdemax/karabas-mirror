@@ -80,6 +80,19 @@
 - Вывод: сервер работает, но там ещё **старый 1.0-win в режиме mirror**.
   Новый GitHub-режим на 83.69.2.63 ещё не развёрнут.
 
+### 6. Счётчик уникальных посетителей
+
+- Обе версии считают уникальные IP-адреса клиентов, сами адреса не сохраняются:
+  `HMAC-SHA256(salt, адрес)[:16]`, IPv6 — до /64, соль — случайная.
+- Счётчик: `visitors.json` в каталоге данных (`dl` на Windows), атомарная запись,
+  переживает перезапуск; сбрасывается удалением файла.
+- Учитываются только успешные (`200`/`206`) запросы к `/dl/cores/*`.
+- Новый посетитель — строка `unique visitors: N` в логе; текущее значение —
+  `unique_visitors` в `/healthz`.
+- Успешные запросы больше не попадают в лог: остаются ошибки, sync и счётчик.
+- Проверено: Python — 9 тестов, включая персистентность и маскирование адресов;
+  Go — `go test`, сборка x64/x86 и ручной прогон `/healthz` + `visitors.json`.
+
 ## Что планируется
 
 1. **Развернуть 1.1-win (GitHub) на 83.69.2.63.**
@@ -134,11 +147,11 @@ dist/win64/karabas-mirror.exe               # готовый x64 без архи
 SHA-256 (актуальные):
 
 ```text
-c71d4734d287c4427e6cad68ef4f85a03eb62d5bb9ba1be67e27cf16acd0fca4  karabas-mirror-win7-x86.zip
-6cbd697656d6dc1478152d5d131f3b86feb05ec3694f31c15eabb5d9fb41366b  karabas-mirror.exe (x86)
-2731299f178f73cfe7d49598e36390bf489e2400167fdb45b34bc492c106bd99  karabas-mirror.exe (x64)
-bca80983c0cd3da0dd2c5d897d527250b8c2907d8706d4113169d302bedb1c82  karabas-mirror-win64.zip
-18813dbe56bd06e3e485404f47c5c0eaacf11ad017ddb447ed68f89c0bb7819c  karabas-mirror-win-src.zip
+bcc2cd24a3bdd99815bc4eea8108b86abab0ded0b7b52342501ccba2bd0445c1  karabas-mirror-win7-x86.zip
+227166396b89c2f1b50dd5bcc49262655006d9561f6575aee1b60b44c641ff16  karabas-mirror.exe (x86)
+2b1112a6c4245b7121da808cd80e85d3afc9b6b9bd01449a2749f241366c3b8a  karabas-mirror.exe (x64)
+e0970d09fc6359563799f2a832b2a43cdc3ee89b05bece1579ca6210ea356ddf  karabas-mirror-win64.zip
+034f3a67ffa4960efabdd675cda5206ddfc829125238f798f013d06699632fe2  karabas-mirror-win-src.zip
 ```
 
 ## Снимок

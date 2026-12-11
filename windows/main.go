@@ -20,6 +20,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/binary"
@@ -49,6 +51,8 @@ const (
 	indexName        = "index.txt"
 	manifestName     = "manifest.json"
 	stateName        = "state.json"
+	visitorName      = "visitors.json"
+	visitorVersion   = 1
 	lockName         = ".sync.lock"
 	defaultPort      = 8095
 	defaultUpstreams = "http://dl.karabas.uk/dl/cores/,http://karabas.uk/dl/cores/"
@@ -209,6 +213,8 @@ func main() {
 	logger, closeLog := newLogger(cfg.LogFile)
 	defer closeLog()
 	logger.Printf("karabas-mirror %s, data %s", version, cfg.DataDir)
+	visitors := newVisitors(cfg.DataDir, logger)
+	logger.Printf("unique visitors: %d", visitors.Unique())
 
 	client := newHTTPClient(cfg.Timeout)
 	syncer := &Syncer{cfg: &cfg, client: client, logger: logger}
@@ -227,10 +233,10 @@ func main() {
 		go syncLoop(ctx, syncer)
 	}
 
-	handler := &Server{cfg: &cfg, logger: logger}
+	handler := &Server{cfg: &cfg, logger: logger, visitors: visitors}
 	httpServer := &http.Server{
 		Addr:              net.JoinHostPort(cfg.Bind, strconv.Itoa(cfg.Port)),
-		Handler:           &loggingHandler{next: handler, logger: logger},
+		Handler:           &loggingHandler{next: handler, logger: logger, visitors: visitors},
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
@@ -1362,11 +1368,159 @@ func (l *syncLock) release() {
 	_ = os.Remove(l.path)
 }
 
+// ---- unique visitors ----
+
+// visitorState is what visitors.json holds: a random salt, the total and the
+// set of truncated HMACs of the addresses already seen.  Addresses themselves
+// are never stored, so the file cannot be turned back into a visitor list.
+type visitorState struct {
+	Version int      `json:"version"`
+	Salt    string   `json:"salt"`
+	Unique  int      `json:"unique"`
+	Seen    []string `json:"seen"`
+}
+
+type Visitors struct {
+	mu     sync.Mutex
+	path   string
+	logger *log.Logger
+	salt   string
+	seen   map[string]struct{}
+	unique int
+}
+
+func newVisitors(dataDir string, logger *log.Logger) *Visitors {
+	v := &Visitors{
+		path:   filepath.Join(dataDir, visitorName),
+		logger: logger,
+		seen:   make(map[string]struct{}),
+	}
+	v.load()
+	return v
+}
+
+// Unique returns the total number of unique visitors seen so far.
+func (v *Visitors) Unique() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.unique
+}
+
+// Add counts an address once and reports whether it was new.
+func (v *Visitors) Add(address string) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.salt == "" {
+		buf := make([]byte, 16)
+		if _, err := rand.Read(buf); err != nil {
+			v.logger.Printf("visitors: no random salt: %v", err)
+			return false
+		}
+		v.salt = hex.EncodeToString(buf)
+	}
+	digest := visitorDigest(v.salt, address)
+	if digest == "" {
+		return false
+	}
+	if _, ok := v.seen[digest]; ok {
+		return false
+	}
+	v.seen[digest] = struct{}{}
+	v.unique++
+	v.saveLocked()
+	v.logger.Printf("unique visitors: %d", v.unique)
+	return true
+}
+
+func (v *Visitors) load() {
+	data, err := os.ReadFile(v.path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			v.logger.Printf("visitors: %v", err)
+		}
+		return
+	}
+	var st visitorState
+	if err := json.Unmarshal(data, &st); err != nil || st.Version != visitorVersion {
+		backup := v.path + ".bak"
+		if err := os.Rename(v.path, backup); err == nil {
+			v.logger.Printf("visitors: unreadable %s moved to %s", v.path, backup)
+		}
+		return
+	}
+	v.salt = st.Salt
+	for _, item := range st.Seen {
+		v.seen[item] = struct{}{}
+	}
+	v.unique = st.Unique
+	if len(v.seen) > v.unique {
+		v.unique = len(v.seen)
+	}
+}
+
+func (v *Visitors) saveLocked() {
+	st := visitorState{
+		Version: visitorVersion,
+		Salt:    v.salt,
+		Unique:  v.unique,
+		Seen:    make([]string, 0, len(v.seen)),
+	}
+	for item := range v.seen {
+		st.Seen = append(st.Seen, item)
+	}
+	data, err := json.Marshal(st)
+	if err != nil {
+		v.logger.Printf("visitors: %v", err)
+		return
+	}
+	tmp := v.path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		v.logger.Printf("visitors: cannot save %s: %v", v.path, err)
+		return
+	}
+	if err := os.Rename(tmp, v.path); err != nil {
+		v.logger.Printf("visitors: cannot save %s: %v", v.path, err)
+	}
+}
+
+// canonicalAddress normalises a client address; IPv6 is folded to its /64
+// prefix because privacy addresses rotate while the prefix stays the same.
+func canonicalAddress(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	host := raw
+	if h, _, err := net.SplitHostPort(raw); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return ""
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String()
+}
+
+func visitorDigest(salt, address string) string {
+	canon := canonicalAddress(address)
+	if canon == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(salt))
+	mac.Write([]byte(canon))
+	return hex.EncodeToString(mac.Sum(nil))[:16]
+}
+
 // ---- HTTP server ----
 
 type Server struct {
-	cfg    *Config
-	logger *log.Logger
+	cfg      *Config
+	logger   *log.Logger
+	visitors *Visitors
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -1441,6 +1595,9 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		state = map[string]any{}
 	}
 	state["ok"] = indexOK
+	if s.visitors != nil {
+		state["unique_visitors"] = s.visitors.Unique()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if !indexOK {
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -1472,8 +1629,9 @@ func syncLoop(ctx context.Context, s *Syncer) {
 }
 
 type loggingHandler struct {
-	next   http.Handler
-	logger *log.Logger
+	next     http.Handler
+	logger   *log.Logger
+	visitors *Visitors
 }
 
 func (h *loggingHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -1484,8 +1642,19 @@ func (h *loggingHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	h.logger.Printf("%s %s %s %d %d %s", host, r.Method, r.URL.RequestURI(),
-		rec.status, rec.bytes, time.Since(start).Round(time.Millisecond))
+	if strings.HasPrefix(r.URL.Path, "/dl/cores/") &&
+		(r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+		(rec.status == http.StatusOK || rec.status == http.StatusPartialContent) {
+		if h.visitors != nil {
+			h.visitors.Add(host)
+		}
+	}
+	// Successful requests are counted by the visitor counter; the access log
+	// keeps errors only, to stay readable on a busy mirror.
+	if rec.status >= 400 {
+		h.logger.Printf("%s %s %s %d %d %s", host, r.Method, r.URL.RequestURI(),
+			rec.status, rec.bytes, time.Since(start).Round(time.Millisecond))
+	}
 }
 
 type responseRecorder struct {

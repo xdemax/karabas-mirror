@@ -9,6 +9,9 @@ manifest.json
 state.json
 .sync.lock
 *.part
+visitors.json
+visitors.json.bak
+visitors.json.tmp
 
 # Logs
 *.log

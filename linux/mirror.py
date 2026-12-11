@@ -25,11 +25,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import http.server
+import ipaddress
 import json
 import logging
 import os
 import re
+import secrets
 import socket
 import sys
 import threading
@@ -47,7 +50,7 @@ try:  # POSIX only; a missing flock just means no protection between processes
 except ImportError:  # pragma: no cover
     fcntl = None
 
-__version__ = "1.0"
+__version__ = "1.1"
 
 LOG = logging.getLogger("karabas-mirror")
 
@@ -58,6 +61,8 @@ DEFAULT_UPSTREAMS = (
 INDEX_NAME = "index.txt"
 MANIFEST_NAME = "manifest.json"
 MANIFEST_VERSION = 1
+VISITORS_NAME = "visitors.json"
+VISITORS_VERSION = 1
 CHUNK = 64 * 1024
 USER_AGENT = "karabas-mirror/%s" % __version__
 INDEX_MAGIC = b"# karabas.uk core mirror"
@@ -109,6 +114,119 @@ def safe_name(name: str) -> bool:
     if any(ord(c) < 0x20 or ord(c) == 0x7F for c in name):
         return False
     return name.lower().endswith((".kg", ".kgfw"))
+
+
+def canonical_address(value: str) -> Optional[str]:
+    """Normalise a client address for uniqueness checks.
+
+    IPv4 is used as is; IPv6 is folded to its /64 prefix, because privacy
+    addresses inside one LAN rotate while the subscriber prefix stays.
+    """
+    text = (value or "").strip()
+    if not text:
+        return None
+    if text.startswith("["):
+        text = text[1:].split("]", 1)[0]
+    text = text.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address):
+        mapped = addr.ipv4_mapped
+        if mapped is not None:
+            return str(mapped)
+        return str(ipaddress.IPv6Network((addr, 64), strict=False).network_address)
+    return str(addr)
+
+
+def visitor_digest(salt: str, address: str) -> Optional[str]:
+    canon = canonical_address(address)
+    if canon is None:
+        return None
+    return hmac.new(salt.encode("utf-8"), canon.encode("utf-8"),
+                    hashlib.sha256).hexdigest()[:16]
+
+
+class VisitorCounter:
+    """Persistent count of unique clients, without storing their addresses.
+
+    Only a truncated HMAC of the address is kept, with a random salt, so the
+    file cannot be turned back into a list of visitors.  The counter lives in
+    visitors.json next to the mirror data and is rewritten atomically whenever
+    a new visitor appears.
+    """
+
+    def __init__(self, data_dir: Path):
+        self.path = Path(data_dir) / VISITORS_NAME
+        self._lock = threading.Lock()
+        self._salt = ""
+        self._seen: set[str] = set()
+        self._unique = 0
+        self._load()
+
+    @property
+    def unique(self) -> int:
+        with self._lock:
+            return self._unique
+
+    def add(self, address: str) -> bool:
+        with self._lock:
+            if not self._salt:
+                self._salt = secrets.token_hex(16)
+            digest = visitor_digest(self._salt, address)
+            if digest is None or digest in self._seen:
+                return False
+            self._seen.add(digest)
+            self._unique += 1
+            self._save()
+            LOG.info("unique visitors: %d", self._unique)
+            return True
+
+    def _load(self) -> None:
+        try:
+            data = json.loads(self.path.read_text("utf-8"))
+        except (OSError, ValueError):
+            data = None
+        if data is None:
+            try:
+                if self.path.exists():
+                    backup = self.path.with_name(self.path.name + ".bak")
+                    os.replace(self.path, backup)
+                    LOG.warning("unreadable %s moved to %s", self.path, backup)
+            except OSError:
+                pass
+            return
+        if not isinstance(data, dict) or data.get("version") != VISITORS_VERSION:
+            LOG.warning("%s has an unknown format, starting a new counter", self.path)
+            return
+        salt = data.get("salt")
+        seen = data.get("seen")
+        if isinstance(salt, str) and salt:
+            self._salt = salt
+        if isinstance(seen, list):
+            self._seen = {item for item in seen if isinstance(item, str)}
+        try:
+            stored = int(data.get("unique") or 0)
+        except (TypeError, ValueError):
+            stored = 0
+        self._unique = max(stored, len(self._seen))
+
+    def _save(self) -> None:
+        data = {
+            "version": VISITORS_VERSION,
+            "salt": self._salt,
+            "unique": self._unique,
+            "seen": list(self._seen),
+        }
+        payload = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_bytes(payload)
+            os.replace(tmp, self.path)
+        except OSError as exc:
+            LOG.warning("cannot save %s: %s", self.path, exc)
 
 
 def parse_index(data: bytes) -> dict[str, MirrorFile]:
@@ -548,6 +666,7 @@ class MirrorHTTPServer(http.server.ThreadingHTTPServer):
         super().__init__(address, handler)
         self.store = store
         self.quiet = quiet
+        self.visitors = VisitorCounter(store.data_dir)
 
 
 class MirrorHandler(http.server.BaseHTTPRequestHandler):
@@ -566,6 +685,17 @@ class MirrorHandler(http.server.BaseHTTPRequestHandler):
             super().handle_one_request()
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
+
+    def log_request(self, code="-", size="-") -> None:
+        # Successful mirror requests are counted by the visitor counter; the
+        # per-request access log is kept for errors only.
+        try:
+            status = int(code)
+        except (TypeError, ValueError):
+            status = 0
+        if status < 400:
+            return
+        super().log_request(code, size)
 
     def do_GET(self) -> None:  # noqa: N802 (http.server API)
         self._handle(head=False)
@@ -595,15 +725,23 @@ class MirrorHandler(http.server.BaseHTTPRequestHandler):
 
     def _health(self) -> None:
         state = self.server.store.state()  # type: ignore[attr-defined]
+        state["unique_visitors"] = self.server.visitors.unique  # type: ignore[attr-defined]
         ok = self.server.store.index() is not None  # type: ignore[attr-defined]
         body = (json.dumps({"ok": ok, **state}, indent=2, sort_keys=True) + "\n").encode("utf-8")
         self._bytes(200 if ok else 503, body, "application/json", "no-cache")
+
+    def _count_visitor(self) -> None:
+        try:
+            self.server.visitors.add(self.client_address[0])  # type: ignore[attr-defined]
+        except Exception:  # never fail a request because of statistics
+            LOG.debug("cannot count visitor", exc_info=True)
 
     def _index(self, head: bool) -> None:
         data = self.server.store.index()  # type: ignore[attr-defined]
         if data is None:
             self._error(503, "the mirror has not been synced yet")
             return
+        self._count_visitor()
         try:
             mtime = self.server.store.index_path.stat().st_mtime  # type: ignore[attr-defined]
         except OSError:
@@ -621,6 +759,7 @@ class MirrorHandler(http.server.BaseHTTPRequestHandler):
         except OSError:
             self._error(404, "not found")
             return
+        self._count_visitor()
         total = st.st_size
         start, end = 0, total - 1
         status = 200
@@ -845,6 +984,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir).expanduser().resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
     server = make_server(data_dir, bind=args.bind, port=args.port, quiet=args.quiet)
+    LOG.info("unique visitors: %d", server.visitors.unique)
     stop = threading.Event()
 
     if args.sync_every > 0 or not args.no_initial_sync:
